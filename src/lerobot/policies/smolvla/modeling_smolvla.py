@@ -71,6 +71,7 @@ from ..utils import (
 )
 from .configuration_smolvla import SmolVLAConfig
 from .drifting_util import drift_loss_grouped
+from .keystone_util import cluster_medoid_select
 from .smolvlm_with_expert import SmolVLMWithExpertModel
 
 
@@ -639,6 +640,10 @@ class VLAFlowMatching(nn.Module):
         for params in self.state_proj.parameters():
             params.requires_grad = self.config.train_state_proj
 
+        # Diagnostics from the latest test-time candidate selection (K > 1 only);
+        # written by _select_test_time_chunk, read offline, never on the hot path.
+        self.last_test_time_info = None
+
     def sample_noise(self, shape, device):
         noise = torch.normal(
             mean=0.0,
@@ -850,9 +855,17 @@ class VLAFlowMatching(nn.Module):
         bsize = state.shape[0]
         device = state.device
 
-        if noise is None:
-            actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
-            noise = self.sample_noise(actions_shape, device)
+        # Test-time self-consistency: K > 1 runs K batched denoising chains off the
+        # shared prefix cache and returns the guarded cluster-medoid chunk. Explicit
+        # caller noise means a caller-controlled deterministic draw: keep K = 1.
+        num_candidates = self.config.test_time_samples if noise is None else 1
+        if num_candidates > 1 and self._rtc_enabled():
+            # Config validation rejects this pairing, but rollout code attaches
+            # rtc_config AFTER from_pretrained, bypassing __post_init__.
+            raise RuntimeError(
+                "test_time_samples > 1 is incompatible with RTC: candidate selection and "
+                "RTC's previous-chunk guidance do not compose."
+            )
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks, state=state
@@ -868,13 +881,21 @@ class VLAFlowMatching(nn.Module):
             use_cache=self.config.use_cache,
             fill_kv_cache=True,
         )
+        if num_candidates > 1:
+            prefix_pad_masks, past_key_values = self._expand_cache(
+                prefix_pad_masks, past_key_values, num_candidates
+            )
+        if noise is None:
+            actions_shape = (bsize * num_candidates, self.config.chunk_size, self.config.max_action_dim)
+            noise = self.sample_noise(actions_shape, device)
+
         num_steps = self.config.num_steps
         dt = -1.0 / num_steps
 
         x_t = noise
         for step in range(num_steps):
             time = 1.0 + step * dt
-            time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(bsize)
+            time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(x_t.shape[0])
 
             def denoise_step_partial_call(input_x_t, current_timestep=time_tensor):
                 return self.denoise_step(
@@ -905,6 +926,12 @@ class VLAFlowMatching(nn.Module):
             if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
                 self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
 
+        if num_candidates > 1:
+            # repeat_interleave expansion is obs-major, so candidate k of obs b sits
+            # at row b*K + k — the [B, K, ...] view below matches that layout.
+            return self._select_test_time_chunk(
+                x_t.view(bsize, num_candidates, self.config.chunk_size, self.config.max_action_dim)
+            )
         return x_t
 
     # ------------------------------------------------------------------ #
@@ -1091,6 +1118,28 @@ class VLAFlowMatching(nn.Module):
         return loss, info
 
     @torch.no_grad()
+    def _select_test_time_chunk(self, candidates):
+        """Guarded cluster-medoid selection over [B, K, chunk, max_action_dim].
+
+        Distances see only the REAL action dims (padding columns carry untrained
+        junk and must not vote), but the returned chunk keeps the full width —
+        downstream slicing is unchanged. Per-call diagnostics land on
+        `self.last_test_time_info` (spread statistic, guard hit, winning cluster
+        size) for offline inspection; nothing reads it on the hot path.
+        """
+        real_dim = candidates.shape[-1]
+        if self.config.action_feature is not None:
+            real_dim = self.config.action_feature.shape[0]
+        flat = candidates[..., :real_dim].flatten(2)  # [B, K, chunk * real_dim]
+        indices, info = cluster_medoid_select(
+            flat,
+            num_clusters=self.config.test_time_clusters,
+            unimodal_tau=self.config.test_time_unimodal_tau,
+        )
+        self.last_test_time_info = info
+        batch_idx = torch.arange(candidates.shape[0], device=candidates.device)
+        return candidates[batch_idx, indices]
+
     def sample_actions_drifting(
         self, images, img_masks, lang_tokens, lang_masks, state, noise=None, **kwargs
     ):
@@ -1100,21 +1149,38 @@ class VLAFlowMatching(nn.Module):
         SAME sampler `f` as `forward_drifting`, so the trained objective and
         the deployed decode are the same function. RTC is rejected at config
         validation: there is no denoising trajectory for it to hook into.
+
+        With `test_time_samples` K > 1 (and no caller noise), the K candidates
+        come from the SAME machinery training used for its G samples
+        (`_sample_one_step_n`: cache expanded once, ONE batched expert pass) and
+        the guarded cluster-medoid chunk is returned — still 1 NFE per candidate.
         """
         bsize = state.shape[0]
         device = state.device
-        if noise is None:
-            noise = self.sample_noise((bsize, self.config.chunk_size, self.config.max_action_dim), device)
+        num_candidates = self.config.test_time_samples if noise is None else 1
         prefix_pad_masks, past_key_values = self._build_prefix_cache(
             images, img_masks, lang_tokens, lang_masks, state
         )
+        if num_candidates > 1:
+            gen = self._sample_one_step_n(
+                num_candidates, bsize, prefix_pad_masks, past_key_values, device
+            )  # [B, K, chunk, max_action_dim]
+            self._check_finite_actions(gen)
+            return self._select_test_time_chunk(gen)
+
+        if noise is None:
+            noise = self.sample_noise((bsize, self.config.chunk_size, self.config.max_action_dim), device)
         actions = self._sample_one_step(noise, prefix_pad_masks, past_key_values)
+        self._check_finite_actions(actions)
+        return actions
+
+    @staticmethod
+    def _check_finite_actions(actions):
         if not torch.isfinite(actions).all():
             bad_count = int((~torch.isfinite(actions)).sum().item())
             raise FloatingPointError(
                 f"SmolVLA drifting inference produced {bad_count} non-finite action values."
             )
-        return actions
 
     def denoise_step(
         self,

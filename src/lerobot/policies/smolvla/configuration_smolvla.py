@@ -126,6 +126,20 @@ class SmolVLAConfig(PreTrainedConfig):
     # port of the E1 PERDIM decomposition onto the grouped drift_loss.
     drifting_perdim_loss: bool = False
 
+    # KeyStone-style test-time self-consistency (arXiv:2605.08638) — inference
+    # only, no retraining. K > 1 draws K candidate chunks from ONE shared prefix
+    # cache and executes the medoid of the dominant cluster (see keystone_util).
+    # Applies to BOTH samplers: the flow-matching path runs K batched Euler
+    # chains; the drifting path folds K into its existing one-pass expansion.
+    # 1 (default) = disabled, byte-identical to the stock sampling paths.
+    test_time_samples: int = 1
+    # C for the k-means stage; the paper's default of 2 encodes "one dominant
+    # valid mode + scattered failures". Clamped to K at runtime.
+    test_time_clusters: int = 2
+    # Unimodality-guard threshold tau: below it the candidates count as one
+    # compact cluster and the global medoid is returned without k-means.
+    test_time_unimodal_tau: float = 0.3
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -177,6 +191,31 @@ class SmolVLAConfig(PreTrainedConfig):
             # NOTE: `num_steps` is a flow-matching integrator setting and is never
             # read on the drift path -- `sample_actions` dispatches to the one-step
             # drift sampler before the Euler loop. It is deliberately left untouched.
+
+        if self.test_time_samples < 1:
+            raise ValueError(f"`test_time_samples` must be >= 1, got {self.test_time_samples}.")
+        if self.test_time_samples > 1:
+            if not self.use_cache:
+                raise ValueError(
+                    "`test_time_samples` > 1 requires `use_cache=True`: candidate sampling expands "
+                    "one shared prefix KV cache across the K chains."
+                )
+            if self.rtc_config is not None:
+                raise ValueError(
+                    "`test_time_samples` > 1 is incompatible with `rtc_config`: RTC guides the "
+                    "denoising of ONE chunk toward the previously committed actions, while "
+                    "test-time selection draws K independent candidates — the two chunk-consistency "
+                    "mechanisms do not compose. (sample_actions re-checks this at runtime because "
+                    "rollout code may attach rtc_config after config validation has already run.)"
+                )
+            if self.test_time_clusters < 2:
+                raise ValueError(
+                    f"`test_time_clusters` must be >= 2 when selection is on, got {self.test_time_clusters}."
+                )
+            if not self.test_time_unimodal_tau > 0:
+                raise ValueError(
+                    f"`test_time_unimodal_tau` must be > 0, got {self.test_time_unimodal_tau}."
+                )
 
     def validate_features(self) -> None:
         for i in range(self.empty_cameras):
