@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
@@ -106,6 +107,25 @@ class SmolVLAConfig(PreTrainedConfig):
     compile_model: bool = False  # Whether to use torch.compile for model optimization
     compile_mode: str = "max-autotune"  # Torch compile mode
 
+    # Drifting loss objective. False keeps the standard flow-matching path.
+    use_drifting_loss: bool = False
+    # Number of generated action samples per observation. Must be >= 2 so samples
+    # can repel each other.
+    drifting_gen_per_label: int = 4
+    # Kernel temperatures used by the canonical Drift field.
+    drifting_temperatures: tuple[float, ...] = (0.05,)
+    # True (default): one drift_loss call per chunk timestep on [n_valid, G,
+    # real_dim] slices, each with its own data-dependent scale (DBPO
+    # `per_timestep_loss`, the E1-validated recipe). False: a single call on the
+    # flattened chunk [B, G, chunk*real_dim] with one global scale per
+    # observation; padded (b, t) rows are zero-masked in both gen and pos.
+    drifting_per_timestep_loss: bool = True
+    # Per-action-dim matching: groups = the real action dims; each dim's
+    # time-series over the chunk (padded steps zero-masked, like flat-chunk) is
+    # matched across the G samples. Mutually exclusive with per-timestep. v4
+    # port of the E1 PERDIM decomposition onto the grouped drift_loss.
+    drifting_perdim_loss: bool = False
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -119,6 +139,44 @@ class SmolVLAConfig(PreTrainedConfig):
             raise NotImplementedError(
                 "`use_delta_joint_actions_aloha` is used by smolvla for aloha real models. It is not ported yet in LeRobot."
             )
+        if self.use_drifting_loss:
+            if self.drifting_gen_per_label < 2:
+                raise ValueError(
+                    "`drifting_gen_per_label` (G) must be >= 2; G=1 degenerates the drift objective "
+                    "(no sibling samples to repel from)."
+                )
+            try:
+                drifting_temperatures = tuple(float(t) for t in self.drifting_temperatures)
+            except TypeError as exc:
+                raise ValueError("`drifting_temperatures` must be a non-empty iterable of floats.") from exc
+            if len(drifting_temperatures) == 0:
+                raise ValueError("`drifting_temperatures` must contain at least one positive value.")
+            for temperature in drifting_temperatures:
+                if not math.isfinite(temperature) or temperature <= 0:
+                    raise ValueError(
+                        "`drifting_temperatures` must contain only finite positive values; "
+                        f"got {self.drifting_temperatures}."
+                    )
+            self.drifting_temperatures = drifting_temperatures
+            if self.drifting_perdim_loss and self.drifting_per_timestep_loss:
+                raise ValueError(
+                    "`drifting_perdim_loss=True` is mutually exclusive with "
+                    "`drifting_per_timestep_loss=True`; set per-timestep loss to False."
+                )
+            if not self.use_cache:
+                raise ValueError(
+                    "`use_cache=False` is unsupported with `use_drifting_loss=True`: the Drift generator "
+                    "builds one observation prefix KV cache and expands it across generated samples."
+                )
+            if self.rtc_config is not None:
+                raise ValueError(
+                    "`rtc_config` is incompatible with `use_drifting_loss=True`: Real-Time Chunking "
+                    "hooks into the multi-step flow-matching integrator, and the Drift sampler is a "
+                    "single forward pass with no integrator to hook into."
+                )
+            # NOTE: `num_steps` is a flow-matching integrator setting and is never
+            # read on the drift path -- `sample_actions` dispatches to the one-step
+            # drift sampler before the Euler loop. It is deliberately left untouched.
 
     def validate_features(self) -> None:
         for i in range(self.empty_cameras):

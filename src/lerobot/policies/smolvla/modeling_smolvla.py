@@ -70,6 +70,7 @@ from ..utils import (
     populate_queues,
 )
 from .configuration_smolvla import SmolVLAConfig
+from .drifting_util import drift_loss_grouped
 from .smolvlm_with_expert import SmolVLMWithExpertModel
 
 
@@ -379,6 +380,26 @@ class SmolVLAPolicy(PreTrainedPolicy):
         actions = self.prepare_action(batch)
         actions_is_pad = batch.get("action_is_pad")
         loss_dict = {}
+
+        if self.config.use_drifting_loss:
+            # One-step "Drifting" objective. `forward_drifting` already slices to
+            # the real action dim and index-selects valid (non-pad) timesteps, so
+            # it returns the final reduced loss (scalar) or per-sample [B] losses
+            # directly -- it bypasses the flow-matching mask/normalize path below.
+            loss_out, drift_info = self.model.forward_drifting(
+                images,
+                img_masks,
+                lang_tokens,
+                lang_masks,
+                state,
+                actions,
+                actions_is_pad=actions_is_pad,
+                reduction=reduction,
+            )
+            loss_dict.update({f"drift_{k}": v for k, v in drift_info.items()})
+            loss_dict["loss"] = loss_out.mean().item() if reduction == "none" else loss_out.item()
+            return loss_out, loss_dict
+
         losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
         original_action_dim = self.config.action_feature.shape[0]
         losses = losses[:, :, :original_action_dim]
@@ -820,6 +841,12 @@ class VLAFlowMatching(nn.Module):
         **kwargs: Unpack[ActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        if self.config.use_drifting_loss:
+            # One-step drifting inference: identical generator `f` to training.
+            return self.sample_actions_drifting(
+                images, img_masks, lang_tokens, lang_masks, state, noise=noise, **kwargs
+            )
+
         bsize = state.shape[0]
         device = state.device
 
@@ -879,6 +906,215 @@ class VLAFlowMatching(nn.Module):
                 self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
 
         return x_t
+
+    # ------------------------------------------------------------------ #
+    # Drifting: one-step generation + drift loss
+    #
+    # The generator `f(eps)` is a single direct-read SmolVLA decode at t=1.0.
+    # The IDENTICAL `f` is used at train time (`forward_drifting`) and inference
+    # (`sample_actions_drifting`), so the objective and deployed decode match.
+    # ------------------------------------------------------------------ #
+    def _build_prefix_cache(self, images, img_masks, lang_tokens, lang_masks, state):
+        """Encode the observation prefix ONCE and fill the KV cache (WITH grad).
+
+        Kept out of `no_grad` on purpose: `embed_prefix` runs `state_proj(state)`
+        and `train_state_proj` is True by default, so wrapping it would silently
+        kill that projection's gradients.
+        """
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, state=state
+        )
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        _, past_key_values = self.vlm_with_expert.forward(
+            attention_mask=prefix_att_2d_masks,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=self.config.use_cache,
+            fill_kv_cache=True,
+        )
+        return prefix_pad_masks, past_key_values
+
+    @staticmethod
+    def _expand_cache(prefix_pad_masks, past_key_values, n):
+        """Expand a batch-B prefix cache to batch B*n via repeat_interleave(dim=0).
+
+        `repeat_interleave` keeps the obs<->sample mapping consistent with a later
+        `[B, n, ...]` reshape (sample s of obs b lands at row b*n + s). Returns
+        FRESH tensors so the original B-sized cache is never mutated.
+        """
+        if n == 1:
+            return prefix_pad_masks, past_key_values
+        exp_pad = prefix_pad_masks.repeat_interleave(n, dim=0)
+        exp_cache = {}
+        for layer_idx, kv in past_key_values.items():
+            exp_cache[layer_idx] = {
+                "key_states": kv["key_states"].repeat_interleave(n, dim=0),
+                "value_states": kv["value_states"].repeat_interleave(n, dim=0),
+            }
+        return exp_pad, exp_cache
+
+    def _sample_one_step(self, noise, prefix_pad_masks, past_key_values):
+        """Drift sampler: actions = f(noise | prefix). One expert pass, 1 NFE.
+
+        There is NO time variable and NO integrator on this path: unlike flow
+        matching (t ~ Beta at train time, an Euler grid at inference), the drift
+        expert is a direct map from noise to actions queried at a single fixed
+        conditioning point. The constant below exists only because the shared
+        suffix embedder has a time channel; at a fixed input that channel
+        degenerates to a learned bias (W_t @ e(1.0) is a constant vector folded
+        into the fusion MLP's bias), so a fresh expert trains over exactly the
+        same function class as a time-free head while keeping the architecture
+        byte-identical to the FM baseline for A/B comparability. GR00T-drifting
+        and DBPO pin their generators' time input the same way.
+        """
+        null_time = torch.ones((noise.shape[0],), dtype=torch.float32, device=noise.device)
+        return self.denoise_step(
+            prefix_pad_masks=prefix_pad_masks,
+            past_key_values=past_key_values,
+            x_t=noise,
+            timestep=null_time,
+        )
+
+    def _sample_one_step_n(self, n, bsize, prefix_pad_masks, past_key_values, device):
+        """Sample `n` actions per observation in one expanded forward.
+
+        Returns [B, n, chunk, max_action_dim] (carries grad through the expert).
+        """
+        exp_pad, exp_cache = self._expand_cache(prefix_pad_masks, past_key_values, n)
+        noise = self.sample_noise((bsize * n, self.config.chunk_size, self.config.max_action_dim), device)
+        samples = self._sample_one_step(noise, exp_pad, exp_cache)  # [B*n, chunk, dim]
+        return samples.view(bsize, n, self.config.chunk_size, self.config.max_action_dim)
+
+    def forward_drifting(
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state,
+        actions,
+        actions_is_pad=None,
+        reduction="mean",
+    ):
+        """Drift loss. Returns (loss, info).
+
+        loss is a scalar (reduction="mean") or per-observation [B]
+        (reduction="none", zeros for fully padded observations). The G
+        generated samples per observation are both the drifted points and
+        each other's negatives; the demo action is the single positive.
+        Distances see only the REAL action dims (sliced before the loss).
+
+        Both granularities are ONE `drift_loss_grouped` call; a group is the
+        unit that owns its own distance ruler and per-temperature force RMS.
+        Per-timestep mode (default): groups = chunk timesteps, [T, B, G, S],
+        with padded (b, t) units masked out of the group statistics and the
+        loss. Flat-chunk mode: one group over the flattened chunk,
+        [1, B, G, chunk * S]; padded (b, t) are zero-masked in BOTH gen and
+        demo, so the identical masks cancel in every pairwise distance and
+        padded coordinates get exactly zero gradient. The scalar loss
+        averages over valid units (timesteps or observations), matching the
+        flow-matching path's valid-count semantics.
+        """
+        bsize = state.shape[0]
+        device = state.device
+
+        action_feature = self.config.action_feature
+        if action_feature is None:
+            raise ValueError("`action_feature` must be set when `use_drifting_loss=True`.")
+        real_dim = action_feature.shape[0]
+        temps = tuple(self.config.drifting_temperatures)
+        chunk = self.config.chunk_size
+
+        # Encode the prefix ONCE (WITH grad), then G samples per observation.
+        prefix_pad_masks, past_key_values = self._build_prefix_cache(
+            images, img_masks, lang_tokens, lang_masks, state
+        )
+        gen = self._sample_one_step_n(
+            self.config.drifting_gen_per_label, bsize, prefix_pad_masks, past_key_values, device
+        )
+        # gen: [B, G, chunk, max_action_dim] (carries grad).
+        gen_real = gen[..., :real_dim]
+        demo_real = actions[:, :, :real_dim]
+        if actions_is_pad is None:
+            valid = torch.ones(bsize, chunk, dtype=torch.bool, device=device)
+        else:
+            valid = ~actions_is_pad
+
+        if getattr(self.config, "drifting_perdim_loss", False):
+            # Groups = REAL action dims: [real_dim, B, G, chunk]; each dim's
+            # time-series is matched across samples. Padded timesteps are
+            # zero-masked in BOTH gen and demo (like flat-chunk) so they cancel
+            # in every distance and get exactly zero gradient; an observation is
+            # valid if any timestep is valid.
+            mask = valid.float()
+            gen_g = (gen_real * mask[:, None, :, None]).permute(3, 0, 1, 2)
+            demo_g = (demo_real * mask[:, :, None]).permute(2, 0, 1).unsqueeze(2)
+            valid_g = valid.any(dim=1).unsqueeze(0).expand(real_dim, bsize)
+        elif self.config.drifting_per_timestep_loss:
+            # Groups = chunk timesteps: [T, B, G, S], one ruler per timestep.
+            gen_g = gen_real.permute(2, 0, 1, 3)
+            demo_g = demo_real.transpose(0, 1).unsqueeze(2)
+            valid_g = valid.transpose(0, 1)
+        else:
+            # One group over the flattened chunk: [1, B, G, chunk * S].
+            mask = valid.float()
+            gen_g = (gen_real * mask[:, None, :, None]).flatten(2).unsqueeze(0)
+            demo_g = (demo_real * mask[:, :, None]).flatten(1)[None, :, None, :]
+            valid_g = valid.any(dim=1).unsqueeze(0)
+
+        per_unit, drift_info = drift_loss_grouped(gen_g, demo_g, valid_g, temps)  # [T_groups, B]
+
+        mean_loss = per_unit.sum() / valid_g.sum().clamp(min=1)
+        per_sample = per_unit.sum(dim=0) / valid_g.sum(dim=0).clamp(min=1)
+
+        # Dashboards. Group statistics average uniformly over non-empty groups
+        # (identical to "one loss call per used timestep"); centroid/variance
+        # are the action-quality proxy and the collapse detector. All scalars
+        # cross the device boundary in ONE host sync.
+        with torch.no_grad():
+            used = valid_g.any(dim=1).to(per_unit.dtype)
+            n_used = used.sum().clamp(min=1.0)
+            names = ["scale"] + [f"loss_{r}" for r in temps]
+            scalars = [(drift_info[k] * used).sum() / n_used for k in names]
+
+            vmask = valid.unsqueeze(-1)
+            denom = (valid.sum() * real_dim).clamp(min=1)
+            centroid_sq = (gen_real.mean(dim=1) - demo_real).square()
+            sample_var = gen_real.var(dim=1, unbiased=False)
+            scalars += [(centroid_sq * vmask).sum() / denom, (sample_var * vmask).sum() / denom]
+            names += ["centroid_mse", "sample_variance"]
+            info = dict(zip(names, torch.stack(scalars).tolist(), strict=True))
+
+        loss = per_sample if reduction == "none" else mean_loss
+        return loss, info
+
+    @torch.no_grad()
+    def sample_actions_drifting(
+        self, images, img_masks, lang_tokens, lang_masks, state, noise=None, **kwargs
+    ):
+        """One-step inference: build the prefix cache once, sample a single chunk.
+
+        No time grid and no Euler integration -- one expert pass through the
+        SAME sampler `f` as `forward_drifting`, so the trained objective and
+        the deployed decode are the same function. RTC is rejected at config
+        validation: there is no denoising trajectory for it to hook into.
+        """
+        bsize = state.shape[0]
+        device = state.device
+        if noise is None:
+            noise = self.sample_noise((bsize, self.config.chunk_size, self.config.max_action_dim), device)
+        prefix_pad_masks, past_key_values = self._build_prefix_cache(
+            images, img_masks, lang_tokens, lang_masks, state
+        )
+        actions = self._sample_one_step(noise, prefix_pad_masks, past_key_values)
+        if not torch.isfinite(actions).all():
+            bad_count = int((~torch.isfinite(actions)).sum().item())
+            raise FloatingPointError(
+                f"SmolVLA drifting inference produced {bad_count} non-finite action values."
+            )
+        return actions
 
     def denoise_step(
         self,
